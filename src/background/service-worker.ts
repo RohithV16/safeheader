@@ -20,7 +20,12 @@ import {
 } from '../shared/storage';
 import type { AuditEventType, ExtensionState, SyncHealth } from '../shared/types';
 import { updateBadge } from './badge-manager';
-import { syncDnrRules } from './dnr-compiler';
+import {
+  compileStateToDnrRules,
+  extractFallbackRedirectRules,
+  findFallbackRedirectUrl,
+  syncDnrRules,
+} from './dnr-compiler';
 
 let syncTimer: ReturnType<typeof setTimeout> | null = null;
 let writeQueue: Promise<unknown> = Promise.resolve();
@@ -110,6 +115,7 @@ function computeDnrSignature(state: ExtensionState): string {
 
 let lastDnrSignature = '';
 let lastSyncHealth: SyncHealth | undefined;
+let fallbackRedirectRules: chrome.declarativeNetRequest.Rule[] | null = null;
 
 async function syncState(rawState: ExtensionState, forceDnr = false): Promise<void> {
   const policy = await loadManagedPolicy();
@@ -121,7 +127,8 @@ async function syncState(rawState: ExtensionState, forceDnr = false): Promise<vo
     return;
   }
 
-  const { health } = await syncDnrRules(effectiveState);
+  const { compiled, health } = await syncDnrRules(effectiveState);
+  fallbackRedirectRules = extractFallbackRedirectRules(compiled);
   lastDnrSignature = currentSignature;
   lastSyncHealth = health;
   await updateBadge(effectiveState, health);
@@ -289,5 +296,59 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   return false;
 });
+
+const FALLBACK_REDIRECT_DEDUPE_MS = 3000;
+const recentFallbackRedirects = new Map<number, { url: string; at: number }>();
+
+async function getFallbackRedirectRules(): Promise<chrome.declarativeNetRequest.Rule[]> {
+  if (fallbackRedirectRules) return fallbackRedirectRules;
+  const policy = await loadManagedPolicy();
+  const { state } = await loadStateWithRecovery();
+  const effectiveState = applyManagedPolicyToState(state, policy);
+  const compiled = await compileStateToDnrRules(effectiveState);
+  fallbackRedirectRules = extractFallbackRedirectRules(compiled);
+  return fallbackRedirectRules;
+}
+
+async function handleTabNavigationFallback(tabId: number, rawUrl: string): Promise<void> {
+  try {
+    const rules = await getFallbackRedirectRules();
+    if (rules.length === 0) return;
+
+    const target = findFallbackRedirectUrl(rules, rawUrl);
+    if (!target || target === rawUrl) return;
+
+    const now = Date.now();
+    const prev = recentFallbackRedirects.get(tabId);
+    if (prev && prev.url === rawUrl && now - prev.at < FALLBACK_REDIRECT_DEDUPE_MS) {
+      return;
+    }
+    recentFallbackRedirects.set(tabId, { url: rawUrl, at: now });
+
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (tab && (tab.url === target || tab.pendingUrl === target)) return;
+    await chrome.tabs.update(tabId, { url: target });
+  } catch (err) {
+    console.error(
+      '[SafeHeader] Tab redirect fallback error:',
+      err instanceof Error ? err.message : 'unknown'
+    );
+  }
+}
+
+// Workaround for Chromium DNR skipping rules on navigations started by another
+// extension (e.g. new-tab override/hijacker extensions). Those navigations only
+// get caught after the user refreshes, which issues a browser-initiated request.
+if (chrome.tabs?.onUpdated) {
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    if (!changeInfo.url && changeInfo.status !== 'loading') return;
+    const url = changeInfo.url ?? tab.pendingUrl ?? tab.url;
+    if (!url || !/^https?:\/\//i.test(url)) return;
+    void handleTabNavigationFallback(tabId, url);
+  });
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    recentFallbackRedirects.delete(tabId);
+  });
+}
 
 scheduleSync();
