@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { compileStateToDnrRules, simulateProfileForUrl } from '../background/dnr-compiler';
+import {
+  compileStateToDnrRules,
+  extractFallbackRedirectRules,
+  findFallbackRedirectUrl,
+  simulateProfileForUrl,
+} from '../background/dnr-compiler';
 import { createDefaultProfile, createDefaultState } from '../shared/storage';
 import type { ExtensionState } from '../shared/types';
 
@@ -149,6 +154,39 @@ describe('compileStateToDnrRules', () => {
     expect(types).toContain('xmlhttprequest');
     expect(types).toContain('script');
     expect(types).toContain('other');
+  });
+
+  it('resolves fallback redirects for tab navigations (new-tab extension hijack workaround)', async () => {
+    const state = createDefaultState();
+    state.security.requireScopeForSensitive = true;
+    state.profiles[0].redirects = [
+      {
+        id: 'rd-hijack',
+        enabled: true,
+        matchType: 'wildcard',
+        fromPattern: '*://hijack.example/*',
+        mode: 'url',
+        toUrl: 'https://www.google.com/',
+      },
+    ];
+
+    const compiled = await compileStateToDnrRules(state);
+    const fallbackRules = extractFallbackRedirectRules(compiled);
+    expect(fallbackRules).toHaveLength(1);
+    expect(findFallbackRedirectUrl(fallbackRules, 'https://hijack.example/landing?src=newtab')).toBe(
+      'https://www.google.com/'
+    );
+    expect(findFallbackRedirectUrl(fallbackRules, 'https://other.example/')).toBeNull();
+    expect(findFallbackRedirectUrl(fallbackRules, 'chrome://newtab/')).toBeNull();
+
+    // Paused state must not apply fallback redirects.
+    const pausedCompiled = await compileStateToDnrRules({ ...state, isPaused: true });
+    expect(extractFallbackRedirectRules(pausedCompiled)).toHaveLength(0);
+
+    // Rules scoped away from main_frame document navigations must not trigger fallback.
+    state.profiles[0].resourceTypes = ['script' as chrome.declarativeNetRequest.ResourceType];
+    const nonDocCompiled = await compileStateToDnrRules(state);
+    expect(extractFallbackRedirectRules(nonDocCompiled)).toHaveLength(0);
   });
 
   it('compiles queryParams and enforces Strict Scope Guard on sensitive params & broad redirects', async () => {

@@ -830,6 +830,69 @@ function matchesDnrCondition(
   return true;
 }
 
+/**
+ * Collects main-frame URL redirect rules for the tab-navigation fallback.
+ *
+ * Chromium has a known limitation where declarativeNetRequest rules are skipped
+ * for navigations initiated/owned by another extension (e.g. a new-tab
+ * hijacker using `chrome.tabs.update`, `window.open`, or its own new-tab
+ * override page). Refreshing makes the navigation browser-initiated, so DNR
+ * starts matching again. The service worker watches tab URL updates for these
+ * missed navigations and applies URL redirects explicitly.
+ */
+export function extractFallbackRedirectRules(
+  compiled: CompiledRuleSet
+): chrome.declarativeNetRequest.Rule[] {
+  return [...compiled.dynamicRules, ...compiled.sessionRules].filter((rule) => {
+    if (rule.action.type !== 'redirect') return false;
+    const dest = rule.action.redirect?.url;
+    if (typeof dest !== 'string' || !dest.trim()) return false;
+    const types = rule.condition.resourceTypes;
+    if (
+      types &&
+      !types.includes('main_frame' as chrome.declarativeNetRequest.ResourceType)
+    ) {
+      return false;
+    }
+    return true;
+  });
+}
+
+/**
+ * Returns the winning redirect destination for a top-level tab URL, or null if
+ * no compiled rule applies.
+ */
+export function findFallbackRedirectUrl(
+  rules: ReadonlyArray<chrome.declarativeNetRequest.Rule>,
+  rawUrl: string
+): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return null;
+  }
+
+  let best: { priority: number; url: string } | null = null;
+  for (const rule of rules) {
+    const dest = rule.action.redirect?.url;
+    if (rule.action.type !== 'redirect' || !dest) continue;
+    const methods = rule.condition.requestMethods;
+    if (methods && !methods.includes('get' as chrome.declarativeNetRequest.RequestMethod)) {
+      continue;
+    }
+    if (!matchesDnrCondition(rule.condition, parsed)) continue;
+    const priority = rule.priority ?? 0;
+    if (!best || priority > best.priority) {
+      best = { priority, url: dest };
+    }
+  }
+  return best ? best.url : null;
+}
+
 function formatTransformSummary(t: chrome.declarativeNetRequest.URLTransform): string {
   const schemePart = t.scheme ? t.scheme + '://' : '';
   const hostPart = t.host ?? '';
